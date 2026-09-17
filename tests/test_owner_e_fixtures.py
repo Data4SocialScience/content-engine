@@ -193,10 +193,8 @@ def test_qc_stage_subjective_check_failure_reported_separately(monkeypatch):
     )
 
 
-def test_qc_stage_subjective_check_error_does_not_block_deterministic_pass(monkeypatch):
-    """If the model judge itself errors (e.g. missing API key), the
-    deterministic pass must still go through - judge unavailability
-    should never fail an otherwise-healthy stage."""
+def test_qc_stage_subjective_check_error_fails_visibly(monkeypatch):
+    """A configured production judge may not fail open when unavailable."""
     from orchestrator.stage_executor import _validate_qc_stage
 
     fixture_path = Path("fixtures/stubs/black_5s.mp4")
@@ -220,4 +218,5 @@ def test_qc_stage_subjective_check_error_does_not_block_deterministic_pass(monke
 
     report = _validate_qc_stage(output, "S70", envelope)
 
-    assert report.passed is True, "judge infrastructure errors must not block a deterministic pass"
+    assert report.passed is False
+    assert report.failure_type == "subjective_quality_check_unavailable"

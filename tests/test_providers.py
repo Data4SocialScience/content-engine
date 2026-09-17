@@ -103,7 +103,7 @@ def test_voice_provider_interface(voice_provider):
 def test_voice_provider_run(voice_provider, sample_envelope, mock_artifact_ref):
     """Test that voice provider returns a valid StageOutputV1 with VoiceTrackV1."""
     # Need to ensure fixture file exists
-    fixture_path = Path(__file__).parent.parent / "fixtures" / "stubs" / "silent_5s.wav"
+    fixture_path = Path(__file__).parent.parent / "fixtures" / "stubs" / "synthetic_voice_test_5s.wav"
     if not fixture_path.exists():
         pytest.skip(f"Fixture file not found: {fixture_path}")
 
@@ -239,7 +239,7 @@ def test_provider_registration():
 
 def test_voice_provider_artifact_persistence(voice_provider, sample_envelope, mock_artifact_ref):
     """Test that voice provider actually calls put_artifact with correct parameters."""
-    fixture_path = Path(__file__).parent.parent / "fixtures" / "stubs" / "silent_5s.wav"
+    fixture_path = Path(__file__).parent.parent / "fixtures" / "stubs" / "synthetic_voice_test_5s.wav"
     if not fixture_path.exists():
         pytest.skip(f"Fixture file not found: {fixture_path}")
 

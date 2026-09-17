@@ -2,13 +2,12 @@
 providers/stub_voice.py
 
 Stub provider for S20 voice generation.
-Returns a VoiceTrackV1 with a reference to a pre-made dummy audio file.
+Returns a VoiceTrackV1 with a reference to a deterministic, non-human,
+test-only synthetic voice fixture.
 """
 
 from __future__ import annotations
 
-import hashlib
-import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,16 +28,20 @@ class StubVoiceProvider(StageProvider):
         """
         Return a VoiceTrackV1 with a reference to a stored dummy audio file.
 
-        Reads the pre-made silent 5-second WAV from fixtures/stubs/,
+        Reads the test-only synthetic 5-second WAV from fixtures/stubs/,
         stores it in MinIO via storage.py, and returns a real ArtifactRefV1.
         """
-        # Get the dummy audio file path
-        fixture_path = Path(__file__).parent.parent.parent / "fixtures" / "stubs" / "silent_5s.wav"
+        fixture_path = (
+            Path(__file__).parent.parent.parent
+            / "fixtures"
+            / "stubs"
+            / "synthetic_voice_test_5s.wav"
+        )
         
         if not fixture_path.exists():
             raise FileNotFoundError(
                 f"Dummy audio file not found at {fixture_path}. "
-                "Please ensure fixtures/stubs/silent_5s.wav exists."
+                "Run scripts/create_dummy_media.py to create the test-only fixture."
             )
 
         # Read the file
@@ -70,6 +73,8 @@ class StubVoiceProvider(StageProvider):
                 "version": "1.0.0",
                 "duration_seconds": 5.0,
                 "stub": True,
+                "test_only": True,
+                "synthetic_non_human": True,
             },
             artifact_refs=[artifact_ref],
         )

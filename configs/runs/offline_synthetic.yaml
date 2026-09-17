@@ -1,0 +1,21 @@
+# Test-only offline evaluation configuration.
+# Every capability is pinned to a local stub (the assembly "stub" entry is
+# the real FFmpeg assembly implementation operating on synthetic fixtures).
+modality: faceless
+topic: Offline synthetic workflow bootstrap check
+voice_id: voice_001
+style_id: style_001
+temporal_host: 127.0.0.1:7233
+privacy: unlisted
+
+providers:
+  intake: stub
+  script_generation: stub
+  voice_synthesis: stub
+  avatar_render: stub
+  media_sync: stub
+  caption_generation: stub
+  assembly: stub
+  quality_control: stub
+  disclosure_check: stub
+  publish: stub

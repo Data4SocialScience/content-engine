@@ -246,11 +246,11 @@ class AvatarPipeline:
         """
         # Hardened G80 gate: check master_video_hash matches current assembly output
         decision_hash = decision.get("master_video_hash")
-        if self._current_master_hash is None or decision_hash == self._current_master_hash:
+        if self._current_master_hash is not None and decision_hash == self._current_master_hash:
             self._approval = decision
         else:
             workflow.logger.warning(
-                f"Ignoring stale approval signal for hash {decision_hash}. "
+                f"Ignoring invalid or stale approval signal for hash {decision_hash}. "
                 f"Expected current master hash: {self._current_master_hash}"
             )
 

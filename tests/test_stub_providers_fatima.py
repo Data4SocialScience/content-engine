@@ -13,6 +13,8 @@ These tests verify that each provider:
 import hashlib
 import json
 
+import pytest
+
 from contracts.common.envelope import (
     ProviderDescriptorV1,
     StageEnvelopeV1,
@@ -92,20 +94,8 @@ def test_stub_captions():
     assert output.payload["run_id"] == "test_run_001" 
 
 
-def test_stub_assembly():
+def test_stub_assembly_rejects_missing_required_inputs():
     provider = AssemblyProvider()
 
-    output = provider.run(
-        make_envelope("S60", provider.capability), "test_run_001"
-    )
-
-    assert len(output.artifact_refs) == 1
-
-    artifact = output.artifact_refs[0]
-
-    stored = get_artifact(artifact)
-
-    assert stored
-    assert output.payload["scene_count"] == 3
-    assert output.payload["duration_seconds"] == 5.0
-    assert output.payload["run_id"] == "test_run_001"
+    with pytest.raises(ValueError, match="S20 audio artifact"):
+        provider.run(make_envelope("S60", provider.capability), "test_run_001")

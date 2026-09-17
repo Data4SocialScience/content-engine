@@ -4,8 +4,8 @@ S60 Assembly Provider.
 Fetches real S20 audio and S40 video artifacts from the envelope,
 muxes them via ffmpeg into a single output file, burns in S50 captions,
 measures duration via ffprobe, and stores the result as the master
-video artifact. Falls back to the black_5s.mp4 fixture if real
-artifacts are missing or ffmpeg is unavailable.
+video artifact. Required inputs and caption rendering fail explicitly;
+there is no fixture substitution in this production validator path.
 """
 import json
 import os
@@ -18,9 +18,6 @@ from contracts.stages.idea_request import Modality
 from contracts.stages.s60_assembly import MasterVideoV1
 from orchestrator.storage import get_artifact, put_artifact
 
-FIXTURE_VIDEO = Path("fixtures") / "stubs" / "black_5s.mp4"
-
-
 def _measure_duration(video_bytes: bytes) -> float:
     with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as f:
         f.write(video_bytes)
@@ -28,14 +25,28 @@ def _measure_duration(video_bytes: bytes) -> float:
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "quiet", "-print_format", "json",
-             "-show_streams", tmp_path],
+             "-show_streams", "-show_format", tmp_path],
             capture_output=True, text=True, timeout=10
         )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"ffprobe failed while measuring assembled video: {result.stderr.strip()}"
+            )
         data = json.loads(result.stdout)
-        duration = float(data["streams"][0].get("duration", 5.0))
-        return duration
-    except Exception:
-        return 5.0
+        duration_values = [
+            stream.get("duration") for stream in data.get("streams", [])
+            if stream.get("duration") is not None
+        ]
+        if data.get("format", {}).get("duration") is not None:
+            duration_values.append(data["format"]["duration"])
+        for value in duration_values:
+            try:
+                duration = float(value)
+            except (TypeError, ValueError):
+                continue
+            if duration > 0:
+                return duration
+        raise RuntimeError("ffprobe returned no positive duration for assembled video")
     finally:
         os.unlink(tmp_path)
 
@@ -119,45 +130,46 @@ def _burn_captions(video_bytes: bytes, words: list[dict]) -> bytes:
     Re-encodes the video stream (required by the subtitles filter — can't
     be combined with -c:v copy), audio stream is passed through untouched."""
     if not words:
-        return video_bytes  # nothing to burn, return unchanged
+        raise ValueError("S60 requires at least one validated caption word")
 
     srt_content = _words_to_srt(words)
 
     with tempfile.TemporaryDirectory() as tmp:
-        video_path = os.path.join(tmp, "input.mp4")
-        srt_path = os.path.join(tmp, "captions.srt")
-        out_path = os.path.join(tmp, "burned.mp4")
+        video_path = Path(tmp) / "input.mp4"
+        srt_path = Path(tmp) / "captions.srt"
+        out_path = Path(tmp) / "burned.mp4"
 
-        with open(video_path, "wb") as f:
-            f.write(video_bytes)
-        with open(srt_path, "w", encoding="utf-8") as f:
-            f.write(srt_content)
+        video_path.write_bytes(video_bytes)
+        srt_path.write_text(srt_content, encoding="utf-8")
 
         result = subprocess.run(
             [
                 "ffmpeg", "-y",
-                "-i", video_path,
-                "-vf", f"subtitles={srt_path}",
+                "-i", video_path.name,
+                "-vf", f"subtitles=filename={srt_path.name}",
                 "-c:a", "copy",
-                out_path,
+                out_path.name,
             ],
+            cwd=tmp,
             capture_output=True, timeout=60
         )
         if result.returncode != 0:
-            raise RuntimeError(f"ffmpeg caption burn-in failed: {result.stderr.decode()}")
+            raise RuntimeError(
+                f"ffmpeg caption burn-in failed: {result.stderr.decode(errors='replace')}"
+            )
 
-        with open(out_path, "rb") as f:
-            return f.read()
+        if not out_path.exists() or out_path.stat().st_size == 0:
+            raise RuntimeError("ffmpeg caption burn-in produced no output")
+        return out_path.read_bytes()
 
 
 class AssemblyProvider:
-    """S60 assembly — real ffmpeg mux when S20/S40 artifacts present, fixture fallback otherwise."""
+    """S60 assembly using required S20, S40, and S50 artifacts."""
     capability: str = "assembly"
 
     def run(self, envelope: StageEnvelopeV1, run_id: str) -> StageOutputV1:
         # Find audio (S20), video (S40), and captions (S50) artifacts
         audio_ref = None
-        video_ref = None
         sync_video_ref = None
         caption_ref = None
         for ref in envelope.artifact_refs:
@@ -166,39 +178,28 @@ class AssemblyProvider:
             if ref.mime_type and ref.mime_type.startswith("video/"):
                 if ref.artifact_id.startswith("sync_") and sync_video_ref is None:
                     sync_video_ref = ref
-                elif video_ref is None:
-                    video_ref = ref
             if ref.mime_type == "application/json" and "captions" in ref.artifact_id and caption_ref is None:
                 caption_ref = ref
 
-        video_ref = sync_video_ref or video_ref  # prefer S40's output; fall back if S40 somehow missing
+        if audio_ref is None:
+            raise ValueError("S60 assembly requires the S20 audio artifact")
+        if sync_video_ref is None:
+            raise ValueError("S60 assembly requires the S40 synchronized video artifact")
+        if caption_ref is None:
+            raise ValueError("S60 assembly requires the S50 captions artifact")
 
-        stub = False
+        audio_bytes = get_artifact(audio_ref)
+        video_bytes = get_artifact(sync_video_ref)
+        if not _has_audio_stream(video_bytes):
+            video_bytes = _mux(audio_bytes, video_bytes)
+
         try:
-            if video_ref is None:
-                raise ValueError("Missing S40 video artifact — falling back to fixture")
-            video_bytes = get_artifact(video_ref)
-            # D-ID already muxes audio into the video — skip mux if audio stream present.
-            # Only mux if the video has no audio track (e.g. stub/local render path).
-            if _has_audio_stream(video_bytes):
-                pass  # D-ID path: audio already embedded, no mux needed
-            else:
-                if audio_ref is None:
-                    raise ValueError("Video has no audio and no S20 audio artifact found")
-                audio_bytes = get_artifact(audio_ref)
-                video_bytes = _mux(audio_bytes, video_bytes)
-        except Exception as e:
-            print(f"[assembly] falling back to fixture: {e}")
-            video_bytes = FIXTURE_VIDEO.read_bytes()
-            stub = True
-
-        # Burn in S50 captions, applies to both the muxed and skip-mux paths
-        if caption_ref is not None:
-            try:
-                captions_data = json.loads(get_artifact(caption_ref))
-                video_bytes = _burn_captions(video_bytes, captions_data.get("words", []))
-            except Exception as e:
-                print(f"[assembly] caption burn-in skipped: {e}")
+            captions_data = json.loads(get_artifact(caption_ref))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("S50 captions artifact is not valid UTF-8 JSON") from exc
+        if not isinstance(captions_data, dict):
+            raise ValueError("S50 captions artifact must contain a JSON object")
+        video_bytes = _burn_captions(video_bytes, captions_data.get("words", []))
 
         artifact = put_artifact(
             data=video_bytes,
@@ -219,7 +220,7 @@ class AssemblyProvider:
         return StageOutputV1(
             payload=master_video.model_dump(mode="json"),
             metadata={
-                "stub": stub,
+                "stub": False,
                 "provider": "assembly_provider",
                 "scene_count": master_video.scene_count,
                 "duration_seconds": master_video.duration_seconds,
@@ -267,16 +268,18 @@ def validate_assembly(
     if not _has_audio_stream(video_bytes):
         failures.append("no audio stream present in assembled output")
 
-    duration = _measure_duration(video_bytes)
-    if duration <= 0:
-        failures.append("assembled video has zero/invalid duration")
-    elif expected_audio_duration is not None:
-        diff = abs(duration - expected_audio_duration)
-        if diff > tolerance:
-            failures.append(
-                f"assembled duration {duration:.2f}s differs from expected "
-                f"audio duration {expected_audio_duration:.2f}s by {diff:.2f}s "
-                f"(tolerance {tolerance}s)"
-            )
+    try:
+        duration = _measure_duration(video_bytes)
+    except Exception as exc:
+        failures.append(f"assembled video duration could not be measured: {exc}")
+    else:
+        if expected_audio_duration is not None:
+            diff = abs(duration - expected_audio_duration)
+            if diff > tolerance:
+                failures.append(
+                    f"assembled duration {duration:.2f}s differs from expected "
+                    f"audio duration {expected_audio_duration:.2f}s by {diff:.2f}s "
+                    f"(tolerance {tolerance}s)"
+                )
 
     return len(failures) == 0, failures

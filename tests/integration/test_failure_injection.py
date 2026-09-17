@@ -412,9 +412,8 @@ async def _run_s20():
         ):
             idea = IdeaRequestV1(
                 idea_request_id=run_id,
-                modality=Modality.AVATAR,
+                modality=Modality.FACELESS,
                 topic="Failure Injection Test S20",
-                identity_id="identity_001",
                 voice_id="voice_001",
             )
 

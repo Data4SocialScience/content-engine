@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 from contracts.common.envelope import ArtifactRefV1
 
 BUCKET = os.environ.get("ARTIFACT_BUCKET", "avatar-harness-poc")
-S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", "http://localhost:9000")
+S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL", "http://127.0.0.1:9000")
 S3_ACCESS_KEY_ID = os.environ.get("S3_ACCESS_KEY_ID", "minioadmin")
 S3_SECRET_ACCESS_KEY = os.environ.get("S3_SECRET_ACCESS_KEY", "minioadmin")
 S3_REGION_NAME = os.environ.get("S3_REGION_NAME", "us-east-1")

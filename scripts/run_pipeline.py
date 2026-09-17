@@ -7,13 +7,14 @@ waiting for an approval signal - use scripts/approve.py to unblock it.
 
 import asyncio
 import json
+import os
 
 from temporalio.client import Client
 
 from contracts.stages.idea_request import IdeaRequestV1, Modality
 from orchestrator.pipeline import TASK_QUEUE, AvatarPipeline
 
-TEMPORAL_HOST = "localhost:7233"
+TEMPORAL_HOST = os.getenv("TEMPORAL_HOST", "127.0.0.1:7233")
 
 
 async def main() -> None:

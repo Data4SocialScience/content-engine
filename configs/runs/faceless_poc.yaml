@@ -27,7 +27,7 @@ topic: How neural networks learn from data
 voice_id: voice_002        # narration profile (Fatima, M4 Day 1 Part 2)
 style_id: style_001
 
-temporal_host: localhost:7233
+temporal_host: 127.0.0.1:7233
 privacy: unlisted
 
 # ── Provider selection ────────────────────────────────────────────────────────

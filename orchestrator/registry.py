@@ -133,31 +133,30 @@ def _instantiate(capability: str, name: str) -> StageProvider:
     return cls()
 
 
-def try_register_real_providers() -> list[str]:
+def try_register_real_providers(
+    explicitly_selected: set[str] | None = None,
+) -> list[str]:
     """
     Register real providers wherever an API key is configured. Unchanged
     in behaviour from M1-M3: this is the *default* when a run config
     doesn't name a provider explicitly.
     """
     real: list[str] = []
+    explicitly_selected = explicitly_selected or set()
 
     for capability, default_name in _KEYED_DEFAULT.items():
-        try:
-            cfg = load_provider_config(capability)
-            has_key = bool(cfg.get("api_key")) or (
-                capability == "caption_generation" and bool(cfg.get("model_size"))
-            )
-            if not has_key:
-                continue
+        cfg = load_provider_config(capability)
+        if capability in explicitly_selected:
+            continue
+        if not cfg.get("api_key"):
+            continue
 
-            # script_generation keeps its `provider:` override in
-            # configs/providers/script_generation.yaml.
-            name = (cfg.get("provider") or default_name).lower()
-            register(_instantiate(capability, name))
-            real.append(capability)
-            print(f"[registry] {capability}: keyed auto-select -> {name}")
-        except Exception as exc:
-            print(f"[registry] {capability} real provider unavailable: {exc}")
+        # script_generation keeps its `provider:` override in
+        # configs/providers/script_generation.yaml.
+        name = (cfg.get("provider") or default_name).lower()
+        register(_instantiate(capability, name))
+        real.append(capability)
+        print(f"[registry] {capability}: keyed auto-select -> {name}")
 
     return real
 
@@ -185,7 +184,8 @@ def register_from_run_config(providers: dict[str, str] | None = None) -> dict[st
     register_all_stubs()
     resolved = {cap: "stub" for cap in _PROVIDER_CATALOG}
 
-    for capability in try_register_real_providers():
+    explicit_capabilities = set((providers or {}).keys())
+    for capability in try_register_real_providers(explicit_capabilities):
         cfg = load_provider_config(capability)
         resolved[capability] = (
             cfg.get("provider") or _KEYED_DEFAULT[capability]

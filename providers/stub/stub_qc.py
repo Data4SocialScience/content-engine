@@ -166,9 +166,11 @@ class StubQCProvider:
         return StageOutputV1(
             payload=qc_report.model_dump(),
             metadata={
-                "stub": False,
+                "stub": True,
                 "provider": "stub_qc_provider",
                 "passed": qc_report.passed,
+                "offline_synthetic": True,
+                "subjective_quality_check": "disabled_for_offline_synthetic_test",
             },
             artifact_refs=[artifact],
         )
