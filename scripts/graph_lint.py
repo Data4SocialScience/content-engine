@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""
-scripts/graph_lint.py — M5 step 11: verify publish path.
-"""
+"""scripts/graph_lint.py - M5 step 11: verify publish path."""
 from __future__ import annotations
 import sys
 from pathlib import Path
@@ -26,7 +24,7 @@ def lint_publish_path():
         findings.append(("ERROR", "G90 missing from STAGE_SEQUENCE"))
 
     if "G80" in stages:
-        findings.append(("ERROR", "G80 must NOT be in STAGE_SEQUENCE — it's a signal wait"))
+        findings.append(("ERROR", "G80 must NOT be in STAGE_SEQUENCE - it is a signal wait"))
     else:
         findings.append(("PASS", "G80 is not in STAGE_SEQUENCE (signal wait)"))
 
@@ -41,7 +39,7 @@ def lint_publish_path():
     if all(s in stages for s in ["S70","G90","S100"]):
         between = stages[stages.index("S70")+1:stages.index("S100")]
         if "G90" in between:
-            findings.append(("PASS", "S70 → G90 → S100: one path through disclosure"))
+            findings.append(("PASS", "S70 -> G90 -> S100: one path through disclosure"))
         else:
             findings.append(("ERROR", "Path from S70 to S100 doesn't go through G90"))
 
@@ -52,7 +50,7 @@ def lint_graph_directory():
     vendors = ["openai","elevenlabs","did","d-id","google","gemini","gpt-4","claude"]
     for f in (Path(__file__).resolve().parent.parent / "graph").glob("*.py"):
         if f.name.startswith("__"): continue
-        content = f.read_text().lower()
+        content = f.read_text(encoding="utf-8").lower()
         for v in vendors:
             if v in content:
                 findings.append(("ERROR", f"graph/{f.name} has vendor name '{v}'"))
@@ -65,7 +63,7 @@ if __name__ == "__main__":
     findings = lint_publish_path() + lint_graph_directory()
     errors = 0
     for sev, msg in findings:
-        icon = {"PASS":"✓","ERROR":"✗"}.get(sev,"?")
+        icon = {"PASS":"OK","ERROR":"ERROR"}.get(sev,"?")
         print(f"  {icon} [{sev}] {msg}")
         if sev == "ERROR": errors += 1
     print(f"\nRESULT: {'FAIL' if errors else 'PASS'}")

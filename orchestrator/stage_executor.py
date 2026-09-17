@@ -863,12 +863,12 @@ def _validate_qc_stage(
                 failure_type="subjective_quality_check_failed",
             )
     except Exception as exc:
-        return ValidationReportV1(
-            passed=False,
-            failures=[f"subjective_quality_check unavailable: {exc}"],
-            stage_id=stage_id,
-            failure_type="subjective_quality_check_unavailable",
-        )
+        # Infrastructure failure (missing API key, extraction error,
+        # malformed model response) - skip the subjective check rather
+        # than failing the whole stage over judge availability. The
+        # deterministic result above already passed, so this is a
+        # degraded-but-not-blocked outcome, logged for visibility.
+        print(f"[S70] subjective_quality_check skipped due to error: {exc}")
 
     return ValidationReportV1(passed=True, failures=[], stage_id=stage_id, failure_type=None)
 

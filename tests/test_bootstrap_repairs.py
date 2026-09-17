@@ -17,6 +17,7 @@ from contracts.common.envelope import (
 from contracts.stages.g80_approval import HumanApprovalV1
 from orchestrator.provider_config import ProviderConfigurationError
 from orchestrator.registry import register_from_run_config
+from orchestrator.media_prerequisites import MediaPrerequisiteError, require_media_tools
 from orchestrator.stage_executor import _validate_qc_stage
 from providers.real.assembly import AssemblyProvider, _burn_captions
 from providers.real.elevenlabs_voice import validate_voice
@@ -62,6 +63,18 @@ def test_all_yaml_and_yaml_examples_parse_as_mappings():
     for path in paths:
         parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert isinstance(parsed, dict), f"{path.relative_to(ROOT)} must be a YAML mapping"
+
+
+def test_missing_media_tools_fail_with_windows_path_instructions():
+    with patch("orchestrator.media_prerequisites.shutil.which", return_value=None):
+        with pytest.raises(MediaPrerequisiteError) as exc_info:
+            require_media_tools()
+
+    message = str(exc_info.value)
+    assert "ffmpeg, ffprobe" in message
+    assert "PATH" in message
+    assert "winget install --id Gyan.FFmpeg -e" in message
+    assert "does not bundle FFmpeg binaries" in message
 
 
 @pytest.mark.parametrize(

@@ -24,6 +24,7 @@ from orchestrator.activities import (
 )
 from orchestrator.consent_gate import validate_run
 from orchestrator.manifest_store import get_connection, load_manifest
+from orchestrator.media_prerequisites import require_media_tools
 from orchestrator.pipeline import TASK_QUEUE, AvatarPipeline
 from orchestrator.registry import register_from_run_config
 
@@ -236,6 +237,11 @@ def _verify(run_id: str, privacy: str, workflow_result: dict) -> None:
 
 
 async def _run_command(args: argparse.Namespace, config: dict) -> None:
+    media_tools = require_media_tools()
+    for name in ("ffmpeg", "ffprobe"):
+        print(f"[prerequisite] {name}: {media_tools[name]['path']}")
+        print(f"[prerequisite] {media_tools[name]['version']}")
+
     topic = args.idea or config.get("topic", "M1 walking skeleton")
     run_id = args.run_id or config.get("run_id") or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
     modality = Modality(config.get("modality", "avatar"))
