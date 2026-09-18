@@ -57,19 +57,16 @@ _PROVIDER_CATALOG: dict[str, dict[str, type]] = {
     "voice_synthesis":    {"stub": StubVoiceProvider,
                            "elevenlabs": ElevenLabsVoiceProvider},
     "avatar_render":      {"stub": StubAvatarProvider,
-                           "did": DIDAvatarProvider},
-    "media_sync":         {"stub": StubSyncProvider},
+                           "did": DIDAvatarProvider,
+                           "faceless_mixed_media": FacelessMixedMediaProvider},
+    "media_sync":         {"stub": StubSyncProvider,
+                           "narration_conform": NarrationConformProvider},
     "caption_generation": {"stub": StubCaptionsProvider,
                            "openai_whisper": OpenAIWhisperCaptionsProvider},
     "assembly":           {"stub": AssemblyProvider},
     "quality_control":    {"stub": StubQCProvider},
     "disclosure_check":   {"stub": StubDisclosureProvider},
     "publish":            {"stub": StubPublishProvider},
-    "avatar_render":      {"stub": StubAvatarProvider,
-                           "did": DIDAvatarProvider,
-                           "faceless_mixed_media": FacelessMixedMediaProvider},
-    "media_sync":         {"stub": StubSyncProvider,
-                           "narration_conform": NarrationConformProvider},
 }
 
 # Which provider a capability auto-selects when an API key is present and
@@ -145,9 +142,9 @@ def try_register_real_providers(
     explicitly_selected = explicitly_selected or set()
 
     for capability, default_name in _KEYED_DEFAULT.items():
-        cfg = load_provider_config(capability)
         if capability in explicitly_selected:
             continue
+        cfg = load_provider_config(capability)
         if not cfg.get("api_key"):
             continue
 
