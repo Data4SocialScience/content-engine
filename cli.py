@@ -1,66 +1,79 @@
-from dotenv import load_dotenv
-load_dotenv()
+from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 import threading
-import time
+from contextlib import suppress
+from datetime import datetime, timezone
 from pathlib import Path
 
 import yaml
+from dotenv import load_dotenv
 from temporalio.client import Client
 from temporalio.worker import Worker
 
-from datetime import datetime
-
+from contracts.stages.g80_approval import ApprovalDecision, HumanApprovalV1
 from contracts.stages.idea_request import IdeaRequestV1, Modality
-from orchestrator.manifest_store import load_manifest
+from orchestrator.activities import (
+    fetch_identity_reference,
+    record_g80_approval,
+    run_intake_stage,
+    run_stage,
+)
+from orchestrator.consent_gate import validate_run
+from orchestrator.manifest_store import get_connection, load_manifest
+from orchestrator.media_prerequisites import require_media_tools
 from orchestrator.pipeline import TASK_QUEUE, AvatarPipeline
 from orchestrator.registry import register_from_run_config
-from orchestrator.activities import run_stage, record_g80_approval, run_intake_stage,fetch_identity_reference
-from orchestrator.consent_gate import validate_run
-from orchestrator.manifest_store import get_connection
-from contracts.stages.g80_approval import ApprovalDecision, HumanApprovalV1
-from datetime import datetime, timezone
-from orchestrator.manifest_store import get_connection
+
+load_dotenv()
+
+DEFAULT_TEMPORAL_HOST = os.getenv("TEMPORAL_HOST", "127.0.0.1:7233")
+PRE_APPROVAL_STAGES = {"S00", "S10", "S20", "S30", "S40", "S50", "S60", "S70"}
+EXPECTED_STAGE_IDS = PRE_APPROVAL_STAGES | {"G80", "G90", "S100"}
 
 
-TEMPORAL_HOST = "localhost:7233"
+def _run_worker(
+    providers: dict[str, str] | None,
+    temporal_host: str,
+    ready: threading.Event,
+    errors: list[BaseException],
+) -> None:
+    """Run the local worker and report startup/runtime failures to the CLI."""
 
-
-# ── Worker (runs in background thread) ────────────────────────────────────────
-
-def _run_worker(providers: dict[str, str] | None = None):
-    """Start the Temporal worker in a daemon thread.
-
-    `providers` is the run config's `providers:` block. It is resolved
-    inside the worker thread because that is where the registry the
-    activities read actually lives -- resolving it in main() would
-    populate a different module-level dict than the one execute_stage
-    calls get() on.
-    """
-
-    async def _worker_main():
+    async def _worker_main() -> None:
         resolved = register_from_run_config(providers)
         print(f"[worker] provider resolution: {resolved}")
-        client = await Client.connect(TEMPORAL_HOST)
+        client = await Client.connect(temporal_host)
         worker = Worker(
             client,
             task_queue=TASK_QUEUE,
             workflows=[AvatarPipeline],
-            activities=[run_stage, record_g80_approval, run_intake_stage,fetch_identity_reference],
+            activities=[
+                run_stage,
+                record_g80_approval,
+                run_intake_stage,
+                fetch_identity_reference,
+            ],
         )
-        print("[worker] Started on task queue: avatar-harness")
+        print(f"[worker] Started on task queue: {TASK_QUEUE}")
+        ready.set()
         await worker.run()
 
-    asyncio.run(_worker_main())
+    try:
+        asyncio.run(_worker_main())
+    except BaseException as exc:
+        errors.append(exc)
+        ready.set()
+        print(f"[worker] ERROR: {exc}", file=sys.stderr)
 
 
-# ── Pipeline trigger ──────────────────────────────────────────────────────────
-
-async def _start_pipeline(idea: IdeaRequestV1) -> tuple[Client,str]:
-    client = await Client.connect(TEMPORAL_HOST)
+async def _start_pipeline(
+    idea: IdeaRequestV1, temporal_host: str
+) -> tuple[Client, str]:
+    client = await Client.connect(temporal_host)
     handle = await client.start_workflow(
         AvatarPipeline.run,
         idea.model_dump_json(),
@@ -70,204 +83,170 @@ async def _start_pipeline(idea: IdeaRequestV1) -> tuple[Client,str]:
     return client, handle.id
 
 
-# ── Wait for G80 ──────────────────────────────────────────────────────────────
+async def _wait_for_g80(
+    client: Client,
+    workflow_id: str,
+    run_id: str,
+    timeout: float,
+    worker_errors: list[BaseException] | None = None,
+) -> str:
+    """Wait for S00-S70 while also watching the workflow for terminal failure."""
+    print("[pipeline] Waiting for stages S00-S70 to complete...")
+    handle = client.get_workflow_handle(workflow_id)
+    result_task = asyncio.create_task(handle.result())
+    deadline = asyncio.get_running_loop().time() + timeout
 
-async def _wait_for_g80(run_id: str, timeout: int = 680) -> str:
-    """Poll manifest until S00-S70 all passed, meaning pipeline is at G80."""
-   
-
-    print("[pipeline] Waiting for stages S00→S70 to complete...")
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            with get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT COUNT(*) FROM manifest_stage_records "
-                        "WHERE run_id = %s AND status = 'passed'",
-                        (run_id,),
-                    )
-                    row = cur.fetchone()
-                    count = row[0] if row else 0
-                    if count >= 8:  # S00 through S70
-                        print(f"[pipeline] {count} stages passed — pipeline paused at G80 ✓")
-                        return run_id
-        except Exception:
-            pass
-        await asyncio.sleep(2)
-    raise TimeoutError("Timed out waiting for G80 pause")
-
-
-# ── Approve ───────────────────────────────────────────────────────────────────
-# for real pipeline we would probably need to pass the real hash and fail 
-# if its not present -- note
-async def _approve(client:Client,workflow_id: str, run_id: str):
-
-
-    master_hash = None
     try:
-        with get_connection() as conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT output_hash FROM stage_run_records WHERE run_id = %s AND stage_id = 'S60'",
-                    (run_id,),
+        while asyncio.get_running_loop().time() < deadline:
+            if worker_errors:
+                raise RuntimeError(f"Local worker stopped: {worker_errors[0]}")
+
+            if result_task.done():
+                try:
+                    await result_task
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Workflow '{workflow_id}' failed before G80: {exc}"
+                    ) from exc
+                raise RuntimeError(
+                    f"Workflow '{workflow_id}' completed before reaching the G80 gate"
                 )
-                row = cur.fetchone()
-                if row and row[0]:
-                    master_hash = row[0]
-    except Exception as e:
-        print(f"[approve] Warning: could not fetch S60 hash: {e}")
 
-    if not master_hash:
-        master_hash = "0" * 64
-        print("[approve] Warning: using fallback hash")
+            try:
+                with get_connection() as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT stage_id FROM manifest_stage_records "
+                            "WHERE run_id = %s AND status = 'passed'",
+                            (run_id,),
+                        )
+                        passed_stage_ids = {row[0] for row in cur.fetchall()}
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Could not read workflow progress from PostgreSQL: {exc}"
+                ) from exc
 
-    print(f"[approve] Signing master video hash: {master_hash[:16]}...")
+            if PRE_APPROVAL_STAGES.issubset(passed_stage_ids):
+                print("[pipeline] S00-S70 passed - pipeline paused at G80")
+                return run_id
+            await asyncio.sleep(0.5)
+    finally:
+        if not result_task.done():
+            result_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await result_task
 
+    raise TimeoutError(
+        f"Timed out after {timeout:g}s waiting for workflow '{workflow_id}' to reach G80"
+    )
+
+
+def _get_master_hash(run_id: str) -> str:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT output_hash FROM stage_run_records "
+                "WHERE run_id = %s AND stage_id = 'S60' AND output_hash IS NOT NULL "
+                "ORDER BY attempt DESC LIMIT 1",
+                (run_id,),
+            )
+            row = cur.fetchone()
+    if not row or not row[0]:
+        raise RuntimeError(
+            f"No S60 output hash exists for run '{run_id}'; refusing test approval"
+        )
+    return row[0]
+
+
+async def _send_explicit_test_approval(
+    client: Client, workflow_id: str, run_id: str
+) -> None:
+    master_hash = _get_master_hash(run_id)
     approval = HumanApprovalV1(
-        reviewer_id="cli_auto_reviewer",
+        reviewer_id="explicit_test_reviewer",
         decision=ApprovalDecision.APPROVED,
         master_video_hash=master_hash,
         timestamp=datetime.now(timezone.utc),
-        comments="Auto-approved via avatar-harness CLI",
+        comments="Explicitly requested by --test-approve for an offline dry run",
     )
     handle = client.get_workflow_handle(workflow_id)
     await handle.signal("approve", approval.model_dump(mode="json"))
-    print("[approve] HumanApprovalV1 signal sent ✓")
+    print(f"[approve] Explicit test approval sent for S60 hash {master_hash[:16]}...")
 
 
-# ── Wait for completion ────────────────────────────────────────────────────────
-
-async def _wait_for_completion(client:Client,workflow_id: str, timeout: int = 60) -> dict:
-    """
-    Wait for the workflow to finish and return its final result dict.
-
-    Previously this discarded handle.result() entirely, which is exactly
-    why _verify() had no way to check real G90/S100 content and fell back
-    to presence-only checks (Ammar Day 2 Part 2). Capturing it here — and
-    AvatarPipeline.run() returning both G90 and S100's payloads, not just
-    S100's — is what makes the real content check possible.
-    """
+async def _wait_for_completion(
+    client: Client, workflow_id: str, timeout: float
+) -> dict:
     handle = client.get_workflow_handle(workflow_id)
     print("[pipeline] Waiting for G90 + S100 to complete...")
-    result = await asyncio.wait_for(handle.result(), timeout=timeout)
-    print("[pipeline] Workflow completed ✓")
+    try:
+        result = await asyncio.wait_for(handle.result(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            f"Timed out after {timeout:g}s waiting for workflow '{workflow_id}' to finish"
+        ) from exc
+    print("[pipeline] Workflow completed")
     return result
 
 
-# ── Verify ────────────────────────────────────────────────────────────────────
-
-def _verify(run_id: str, privacy: str, workflow_result: dict | None = None):
+def _verify(run_id: str, privacy: str, workflow_result: dict) -> None:
     print("\n" + "=" * 60)
     print("M1 VERIFICATION")
     print("=" * 60)
 
-    try:
-        manifest = load_manifest(run_id)
-    except Exception as e:
-        print(f"✗ Could not load manifest: {e}")
-        sys.exit(1)
-
-    total_stages = len(manifest.stages)
-
-    passed = 0
-    sha_valid = True
+    manifest = load_manifest(run_id)
+    passed_stage_ids = {
+        stage.stage_id for stage in manifest.stages if stage.status.value == "passed"
+    }
 
     for stage in manifest.stages:
         status = stage.status.value
-        mark = "✓" if status == "passed" else "✗"
-        print(f"  {mark} {stage.stage_id:6} | {status:8} | {len(stage.output_artifact_ids)} artifact(s)")
-        if status == "passed":
-            passed += 1
+        mark = "PASS" if status == "passed" else "FAIL"
+        print(
+            f"  {mark:4} {stage.stage_id:6} | {status:8} | "
+            f"{len(stage.output_artifact_ids)} artifact(s)"
+        )
 
-
-    checkpoint_count = passed
-    passed_stage_ids = {s.stage_id for s in manifest.stages if s.status.value == "passed"}
-    total_stages = len(set(s.stage_id for s in manifest.stages))
-    checkpoint_count = len(passed_stage_ids)
-
-    # ── Real content checks (Part 2) ────────────────────────────────────────
-    synthetic_flag = False
-    receipt_found = False
-    receipt_privacy = None
-    receipt_dry_run = None
-
-    if workflow_result:
-        g90_payload = (workflow_result.get("G90") or {}).get("payload") or {}
-        s100_payload = (workflow_result.get("S100") or {}).get("payload") or {}
-
-        synthetic_flag = bool(g90_payload.get("contains_synthetic_media", False))
-        receipt_found = bool(s100_payload)
-        receipt_privacy = s100_payload.get("privacy")
-        receipt_dry_run = s100_payload.get("dry_run")
-    else:
-        # Fallback to presence-only check if no result was captured
-        # (e.g. verify run against a past run_id with no live workflow handle).
-        for stage in manifest.stages:
-            if stage.stage_id == "G90" and stage.status.value == "passed":
-                synthetic_flag = True
-            if stage.stage_id == "S100" and stage.status.value == "passed":
-                receipt_found = True
-
+    g90_payload = (workflow_result.get("G90") or {}).get("payload") or {}
+    s100_payload = (workflow_result.get("S100") or {}).get("payload") or {}
+    synthetic_flag = g90_payload.get("contains_synthetic_media") is True
+    receipt_found = bool(s100_payload)
+    receipt_privacy = s100_payload.get("privacy")
+    receipt_dry_run = s100_payload.get("dry_run")
     effective_privacy = receipt_privacy or privacy
 
     print()
-    print(f"  Stages passed:      {passed}/{total_stages}")
-    print(f"  checkpoint_count:   {checkpoint_count}/{total_stages}")
-    print(f"  SHA checks:         {'✓ verified by stage_executor' if passed == total_stages else '✗ not all passed'}")
-    print(f"  containsSyntheticMedia=true: {'✓' if synthetic_flag else '✗ G90 did not confirm true'}")
-    print(f"  privacy=unlisted:   {'✓' if effective_privacy == 'unlisted' else f'✗ was {effective_privacy}'}")
-    print(f"  publish receipt:    {'✓' if receipt_found else '✗ S100 missing'}")
-    if receipt_dry_run is not None:
-        print(f"  dry_run:            {receipt_dry_run}")
+    expected_passed = EXPECTED_STAGE_IDS.issubset(passed_stage_ids)
+    print(f"  Stages passed:      {len(EXPECTED_STAGE_IDS & passed_stage_ids)}/{len(EXPECTED_STAGE_IDS)}")
+    print(f"  SHA checks:         {'passed' if expected_passed else 'failed'}")
+    print(f"  synthetic media:    {synthetic_flag}")
+    print(f"  privacy=unlisted:   {effective_privacy == 'unlisted'}")
+    print(f"  publish receipt:    {receipt_found}")
+    print(f"  dry_run:            {receipt_dry_run}")
 
-    print()
     all_pass = (
-        checkpoint_count >= total_stages
-        and sha_valid
+        expected_passed
         and synthetic_flag
         and receipt_found
         and effective_privacy == "unlisted"
+        and receipt_dry_run is True
     )
-
-    if all_pass:
-        print("M1 RESULT: ✓ PASS")
-    else:
-        print("M1 RESULT: ✗ FAIL — see above")
-        sys.exit(1)
+    if not all_pass:
+        raise RuntimeError("Offline workflow verification failed; see checks above")
+    print("M1 RESULT: PASS")
 
 
-# ── CLI entry point ───────────────────────────────────────────────────────────
-
-def main():
-    parser = argparse.ArgumentParser(prog="avatar-harness")
-    sub = parser.add_subparsers(dest="command")
-
-    run_parser = sub.add_parser("run", help="Run the full pipeline end to end")
-    run_parser.add_argument("--run-id", default=None, help="Override run ID (default: auto-generated timestamp)")
-    run_parser.add_argument("--config", required=True, help="Path to run config YAML")
-    run_parser.add_argument("--idea", required=False, help="Override topic from config")
-    run_parser.add_argument("--privacy", default="unlisted", choices=["unlisted", "private"])
-
-    args = parser.parse_args()
-
-    if args.command != "run":
-        parser.print_help()
-        sys.exit(1)
-
-    # Load config
-    config_path = Path(args.config)
-    if not config_path.exists():
-        print(f"Config not found: {config_path}")
-        sys.exit(1)
-
-    with open(config_path) as f:
-        config = yaml.safe_load(f)
+async def _run_command(args: argparse.Namespace, config: dict) -> None:
+    media_tools = require_media_tools()
+    for name in ("ffmpeg", "ffprobe"):
+        print(f"[prerequisite] {name}: {media_tools[name]['path']}")
+        print(f"[prerequisite] {media_tools[name]['version']}")
 
     topic = args.idea or config.get("topic", "M1 walking skeleton")
     run_id = args.run_id or config.get("run_id") or f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
-    modality = Modality(config.get("modality", "AVATAR"))
+    modality = Modality(config.get("modality", "avatar"))
     identity_id = config.get("identity_id") if modality == Modality.AVATAR else None
+    temporal_host = config.get("temporal_host") or DEFAULT_TEMPORAL_HOST
 
     idea = IdeaRequestV1(
         idea_request_id=run_id,
@@ -279,39 +258,107 @@ def main():
     )
     validate_run(idea)
 
-    print(f"\n{'='*60}")
-    print(f"AVATAR HARNESS — run")
-    print(f"  run_id:   {run_id}")
-    print(f"  topic:    {topic}")
-    print(f"  modality: {modality.value}")
-    print(f"  privacy:  {args.privacy}")
-    print(f"{'='*60}\n")
+    print(f"\n{'=' * 60}")
+    print("AVATAR HARNESS - run")
+    print(f"  run_id:          {run_id}")
+    print(f"  topic:           {topic}")
+    print(f"  modality:        {modality.value}")
+    print(f"  privacy:         {args.privacy}")
+    print(f"  temporal_host:   {temporal_host}")
+    print(f"  explicit approve:{args.test_approve}")
+    print(f"{'=' * 60}\n")
 
-  
     provider_overrides = config.get("providers") or {}
+    if not isinstance(provider_overrides, dict):
+        raise ValueError("Run config 'providers' must be a YAML mapping")
     if provider_overrides:
         print(f"  providers: {provider_overrides}")
 
+    worker_ready = threading.Event()
+    worker_errors: list[BaseException] = []
     worker_thread = threading.Thread(
-        target=_run_worker, args=(provider_overrides,), daemon=True
+        target=_run_worker,
+        args=(provider_overrides, temporal_host, worker_ready, worker_errors),
+        daemon=True,
     )
     worker_thread.start()
-    time.sleep(2) 
+    if not worker_ready.wait(timeout=min(args.timeout_seconds, 15.0)):
+        raise TimeoutError("Timed out waiting for the local Temporal worker to start")
+    if worker_errors:
+        raise RuntimeError(f"Local worker failed to start: {worker_errors[0]}")
 
-    client,workflow_id = asyncio.run(_start_pipeline(idea))
+    client, workflow_id = await asyncio.wait_for(
+        _start_pipeline(idea, temporal_host), timeout=args.timeout_seconds
+    )
     print(f"[pipeline] Started workflow: {workflow_id}")
-    print(f"[pipeline] Monitor: http://localhost:8080/namespaces/default/workflows/{workflow_id}")
 
-    asyncio.run(_wait_for_g80(run_id))
+    await _wait_for_g80(
+        client,
+        workflow_id,
+        run_id,
+        timeout=args.timeout_seconds,
+        worker_errors=worker_errors,
+    )
 
-    asyncio.run(_approve(client,workflow_id, run_id))
+    if not args.test_approve:
+        print("[pipeline] G80 reached. No approval was sent.")
+        print(
+            "[pipeline] Continue only with an explicit action: "
+            f"python -m scripts.approve {workflow_id} {run_id} approved"
+        )
+        return
 
-
-    workflow_result = asyncio.run(_wait_for_completion(client,workflow_id))
-
-    
+    await _send_explicit_test_approval(client, workflow_id, run_id)
+    workflow_result = await _wait_for_completion(
+        client, workflow_id, timeout=args.timeout_seconds
+    )
     _verify(run_id, args.privacy, workflow_result)
 
 
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="avatar-harness")
+    sub = parser.add_subparsers(dest="command")
+    run_parser = sub.add_parser("run", help="Run the offline-capable pipeline")
+    run_parser.add_argument("--run-id", default=None, help="Override the run ID")
+    run_parser.add_argument("--config", required=True, help="Path to run config YAML")
+    run_parser.add_argument("--idea", help="Override topic from config")
+    run_parser.add_argument("--privacy", default="unlisted", choices=["unlisted", "private"])
+    run_parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=180.0,
+        help="Bound for worker startup, G80, and completion waits",
+    )
+    run_parser.add_argument(
+        "--test-approve",
+        action="store_true",
+        help="Explicitly approve the real S60 hash at G80 for this dry-run test",
+    )
+
+    args = parser.parse_args()
+    if args.command != "run":
+        parser.print_help()
+        return 1
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive")
+
+    config_path = Path(args.config)
+    if not config_path.exists():
+        print(f"ERROR: Config not found: {config_path}", file=sys.stderr)
+        return 1
+    try:
+        config = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        if not isinstance(config, dict):
+            raise ValueError("run config must contain a YAML mapping")
+        asyncio.run(_run_command(args, config))
+    except KeyboardInterrupt:
+        print("ERROR: Interrupted", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

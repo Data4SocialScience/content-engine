@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 
 class ApprovalDecision(str, Enum):
@@ -37,6 +37,16 @@ class HumanApprovalV1(BaseModel):
     comments: Optional[str] = Field(
         default=None, description="Optional reviewer notes"
     )
+
+    @field_validator("master_video_hash")
+    @classmethod
+    def validate_master_video_hash(cls, value: str) -> str:
+        lowered = value.lower()
+        if any(character not in "0123456789abcdef" for character in lowered):
+            raise ValueError("master_video_hash must be a 64-character hexadecimal SHA-256")
+        if lowered == "0" * 64:
+            raise ValueError("master_video_hash must not be the all-zero placeholder")
+        return lowered
 
     model_config = {"extra": "forbid"}
 

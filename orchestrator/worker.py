@@ -7,6 +7,7 @@ then runs the AvatarPipeline workflow.
 from dotenv import load_dotenv
 load_dotenv()
 import asyncio
+import os
 
 from temporalio.client import Client
 from temporalio.worker import Worker
@@ -22,14 +23,13 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 
-TEMPORAL_HOST = "localhost:7233"
+TEMPORAL_HOST = os.getenv("TEMPORAL_HOST", "127.0.0.1:7233")
 
 def _providers_from_env() -> dict[str, str]:
     """Standalone workers have no --config flag, so they read the same run
     config via RUN_CONFIG. Without this, a faceless run started against a
     standalone worker would silently resolve avatar providers and still
     produce a green M4 diff -- a passed milestone proving nothing."""
-    import os
     from pathlib import Path
     import yaml
 
@@ -39,7 +39,9 @@ def _providers_from_env() -> dict[str, str]:
     cfg_path = Path(path)
     if not cfg_path.exists():
         raise SystemExit(f"[worker] RUN_CONFIG points at a missing file: {path}")
-    cfg = yaml.safe_load(cfg_path.read_text()) or {}
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"[worker] RUN_CONFIG must contain a YAML mapping: {path}")
     return cfg.get("providers") or {}
 
 
@@ -48,7 +50,7 @@ async def main():
     resolved = register_from_run_config(_providers_from_env())
     print(f"[worker] provider resolution: {resolved}")
     
-    client = await Client.connect("localhost:7233")
+    client = await Client.connect(TEMPORAL_HOST)
     
     
     worker = Worker(

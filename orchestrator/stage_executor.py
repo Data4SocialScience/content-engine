@@ -811,6 +811,18 @@ def _validate_qc_stage(
             failure_type="qc_failed",
         )
 
+    if output.metadata.get("offline_synthetic") is True:
+        print(
+            "[S70] subjective_quality_check explicitly disabled by the "
+            "test-only offline synthetic QC provider"
+        )
+        return ValidationReportV1(
+            passed=True,
+            failures=[],
+            stage_id=stage_id,
+            failure_type=None,
+        )
+
     # Deterministic checks passed - now run the subjective_quality_check
     # as a separate, clearly labeled layer. Failure here is reported with
     # its own distinct failure_type so it's never confused with a

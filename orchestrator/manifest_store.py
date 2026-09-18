@@ -12,11 +12,12 @@ from graph.pipeline_graph import STAGE_SEQUENCE
 
 
 DB_CONFIG = {
-    "host": os.getenv("DB_HOST", "localhost"),
+    "host": os.getenv("DB_HOST", "127.0.0.1"),
     "port": int(os.getenv("DB_PORT", 5432)),
     "dbname": os.getenv("DB_NAME", "content_engine"),
     "user": os.getenv("DB_USER", "temporal"),
     "password": os.getenv("DB_PASSWORD", "temporal"),
+    "connect_timeout": int(os.getenv("DB_CONNECT_TIMEOUT_SECONDS", 5)),
 }
 
 CANONICAL_STAGE_ORDER = [stage_id for stage_id, _ in STAGE_SEQUENCE]

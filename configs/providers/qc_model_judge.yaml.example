@@ -1,2 +1,3 @@
+# Copy to qc_model_judge.yaml only after replacing the rejected placeholder.
 api_key: YOUR_GEMINI_API_KEY_HERE
 model_id: gemini-1.5-flash

@@ -7,13 +7,17 @@ Usage:
 """
 
 import asyncio
+import os
 import sys
 from datetime import datetime, timezone
 
+from dotenv import load_dotenv
 from temporalio.client import Client
 
 from contracts.stages.g80_approval import ApprovalDecision, HumanApprovalV1
 from orchestrator.manifest_store import load_manifest
+
+load_dotenv()
 
 
 def get_master_hash(run_id: str) -> str:
@@ -39,10 +43,11 @@ def get_master_hash(run_id: str) -> str:
                     print(f"Found S60 hash from telemetry: {row[0]}")
                     return row[0]
     except Exception as e:
-        print(f"Warning: could not query telemetry for hash: {e}")
+        raise RuntimeError(f"could not query telemetry for the S60 hash: {e}") from e
 
-    print("Warning: could not find S60 hash, using None — G80 gate will accept any hash.")
-    return None
+    raise RuntimeError(
+        f"No S60 output hash exists for run '{run_id}'. Refusing to send an approval."
+    )
 
 
 async def main() -> None:
@@ -58,20 +63,16 @@ async def main() -> None:
 
     master_video_hash = get_master_hash(run_id)
 
-    # G80 gate accepts None hash (sets _current_master_hash check to pass-through)
-    # Use a 64-char placeholder only if we truly can't find the real one
-    if master_video_hash is None:
-        master_video_hash = "0" * 64
-
     approval_payload = HumanApprovalV1(
-        reviewer_id="cli_reviewer",
+        reviewer_id="explicit_test_reviewer",
         decision=decision_enum,
         master_video_hash=master_video_hash,
         timestamp=datetime.now(timezone.utc),
-        comments="Approved via CLI approve.py script",
+        comments="Explicit test approval via scripts/approve.py",
     )
 
-    client = await Client.connect("localhost:7233")
+    temporal_host = os.getenv("TEMPORAL_HOST", "127.0.0.1:7233")
+    client = await Client.connect(temporal_host)
     handle = client.get_workflow_handle(workflow_id)
 
     await handle.signal("approve", approval_payload.model_dump(mode="json"))

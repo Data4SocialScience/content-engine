@@ -8,29 +8,32 @@ Integration tests that prove the correction loop's central claim:
   - Stages downstream of the failed stage are not invalidated by a
     local retry at that stage — they only ever show a single attempt.
 
-All tests use WorkflowEnvironment.start_time_skipping() so Temporal's
-internal timers (including the G80 30-minute approval window) advance
-instantly without real wall-clock waits.
+Tests use WorkflowEnvironment.start_time_skipping(). The S20 test terminates
+G80 with an explicit rejection because its real PostgreSQL/S3 activities make
+relying on automatic time advancement nondeterministic.
 """
 import asyncio
 import hashlib
 import json
 import subprocess
 import time
+from pathlib import Path
 
 import pytest
 
 from contracts.common.envelope import StageEnvelopeV1, StageOutputV1
 from contracts.common.manifest import StageStatus
+from contracts.stages.g80_approval import ApprovalDecision, HumanApprovalV1
 from contracts.stages.idea_request import IdeaRequestV1, Modality
 from contracts.stages.s20_voice import VoiceTrackV1
+from contracts.stages.s30_avatar import PrimaryVisualTrackV1
 from orchestrator import registry
 from orchestrator.activities import record_g80_approval, run_intake_stage, run_stage
 from orchestrator.manifest_store import get_connection, load_manifest
 from orchestrator.pipeline import AvatarPipeline, TASK_QUEUE
 from orchestrator.storage import BUCKET, _make_s3_client, put_artifact
 from temporalio import activity
-from temporalio.exceptions import FailureError
+from temporalio.client import WorkflowFailureError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 from datetime import datetime, timezone
@@ -82,9 +85,15 @@ def _fetch_artifact_hash(artifact_id: str) -> str:
 
 @activity.defn(name="fetch_identity_reference")
 async def mock_fetch_identity_reference(identity_id: str) -> dict:
-    """Lightweight stand-in — avoids a real DB lookup during tests."""
-    data = json.dumps({"stub": True}).encode()
-    ref = put_artifact(data=data, artifact_id=f"identity_ref_{identity_id}", mime_type="image/png")
+    """Deterministic active-consent identity fixture for avatar tests."""
+    if identity_id != "identity_001":
+        raise ValueError(f"No active test consent fixture for {identity_id}")
+    data = (Path("fixtures") / "stubs" / "mona_lisa.png").read_bytes()
+    ref = put_artifact(
+        data=data,
+        artifact_id=f"identity_ref_{identity_id}",
+        mime_type="image/png",
+    )
     return ref.model_dump()
 
 
@@ -207,6 +216,52 @@ class _FailOnceVoiceThenSucceed:
             payload=voice_track.model_dump(),
             metadata={"provider": "mock_voice"},
             artifact_refs=[artifact_ref],
+        )
+
+
+class _DeterministicAvatarProvider:
+    """Three-second avatar fixture matching the consented Mona Lisa image."""
+
+    capability = "avatar_render"
+
+    def run(self, envelope: StageEnvelopeV1, run_id: str) -> StageOutputV1:
+        identity_ref = next(
+            (ref for ref in envelope.artifact_refs if ref.artifact_id == "identity_ref_identity_001"),
+            None,
+        )
+        if identity_ref is None:
+            raise ValueError("deterministic avatar test requires identity_001 fixture")
+
+        source = Path("fixtures") / "stubs" / "did_smoke_test.mp4"
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-v", "error",
+                "-i", str(source),
+                "-t", "3",
+                "-an",
+                "-c:v", "copy",
+                "-movflags", "frag_keyframe+empty_moov",
+                "-f", "mp4",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=20,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError(
+                f"deterministic avatar fixture creation failed: {proc.stderr.decode(errors='replace')}"
+            )
+        artifact = put_artifact(
+            data=proc.stdout,
+            artifact_id=f"avatar_{run_id}",
+            mime_type="video/mp4",
+        )
+        track = PrimaryVisualTrackV1(run_id=run_id, video_artifact=artifact)
+        return StageOutputV1(
+            payload=track.model_dump(),
+            metadata={"provider": "deterministic_avatar_test_fixture"},
+            artifact_refs=[artifact],
         )
 
 
@@ -402,6 +457,7 @@ async def _run_s20():
         bad_fixture_path="fixtures/failures/corrupt_audio.wav",
     )
     registry.register(mock_s20)
+    registry.register(_DeterministicAvatarProvider())
 
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with Worker(
@@ -418,19 +474,51 @@ async def _run_s20():
                 voice_id="voice_001",
             )
 
-            # The workflow will proceed past S20, run downstream stages, then hit the
-            # G80 human-approval gate which times out in the time-skipping environment
-            # (no signal is sent). We catch that expected failure and assert on the
-            # manifest — all stage entries are already committed to Postgres by then.
-            try:
-                await env.client.execute_workflow(
-                    AvatarPipeline.run,
-                    args=[idea.model_dump_json()],
-                    id=f"wf_{run_id}",
-                    task_queue=TASK_QUEUE,
-                )
-            except (FailureError, Exception):
-                pass  # G80 timeout or workflow completion error is expected here.
+            handle = await env.client.start_workflow(
+                AvatarPipeline.run,
+                args=[idea.model_dump_json()],
+                id=f"wf_{run_id}",
+                task_queue=TASK_QUEUE,
+            )
+
+            # Do not wait for the workflow's 30-minute G80 timer. Mixing a
+            # time-skipping Temporal server with real PostgreSQL/S3 activities
+            # can leave that timer waiting in wall-clock time. Poll for S70 with
+            # a short bound, then send an explicit rejection for the real S60
+            # hash so the workflow reaches a deterministic terminal failure.
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                try:
+                    stages = load_manifest(run_id).stages
+                    if any(
+                        stage.stage_id == "S70" and stage.status == StageStatus.PASSED
+                        for stage in stages
+                    ):
+                        break
+                except ValueError:
+                    pass
+                await asyncio.sleep(0.1)
+            else:
+                pytest.fail("Timed out waiting 30s for S70 before deterministic G80 rejection")
+
+            with get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT output_hash FROM stage_run_records "
+                        "WHERE run_id=%s AND stage_id='S60' ORDER BY attempt DESC LIMIT 1",
+                        (run_id,),
+                    )
+                    s60_row = cur.fetchone()
+            assert s60_row and s60_row[0], "S60 hash is required for G80 rejection"
+            rejection = HumanApprovalV1(
+                reviewer_id="integration_test",
+                decision=ApprovalDecision.REJECTED,
+                master_video_hash=s60_row[0],
+                comments="Terminate S20 retry test deterministically at G80",
+            )
+            await handle.signal("approve", rejection.model_dump(mode="json"))
+            with pytest.raises(WorkflowFailureError):
+                await asyncio.wait_for(handle.result(), timeout=15)
 
             stages = load_manifest(run_id).stages
 
